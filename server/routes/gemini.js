@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { aiLimiter } = require('../middleware/rateLimit');
 
 // ==========================================
 // KI-Provider Hilfsfunktionen (Fallback-Kette)
@@ -93,7 +94,7 @@ async function tryPollinations(prompt) {
 // ==========================================
 // POST /api/gemini/formulierung
 // ==========================================
-router.post('/formulierung', async (req, res) => {
+router.post('/formulierung', aiLimiter, async (req, res) => {
   const { kontext, aufgabe } = req.body;
 
   if (!kontext || !aufgabe) {

@@ -3,13 +3,15 @@ const router = express.Router();
 const User = require('../models/User');
 const jwt = require('jsonwebtoken');
 const { check, validationResult } = require('express-validator');
+const { authLimiter } = require('../middleware/rateLimit');
 
 // Registrierung
-router.post('/register', [
-  check('name').not().isEmpty(),
-  check('username').not().isEmpty(),
+// isString() verhindert NoSQL-Operator-Injection (z. B. { "$gt": "" }).
+router.post('/register', authLimiter, [
+  check('name').isString().trim().notEmpty(),
+  check('username').isString().trim().notEmpty(),
   check('email').isEmail(),
-  check('password').isLength({ min: 6 })
+  check('password').isString().isLength({ min: 6 })
 ], async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -42,9 +44,10 @@ router.post('/register', [
 });
 
 // Login
-router.post('/login', [
-  check('username').not().isEmpty(),
-  check('password').not().isEmpty()
+// isString() verhindert NoSQL-Operator-Injection im username-Feld.
+router.post('/login', authLimiter, [
+  check('username').isString().trim().notEmpty(),
+  check('password').isString().notEmpty()
 ], async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {

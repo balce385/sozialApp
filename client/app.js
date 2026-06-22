@@ -5,6 +5,19 @@ let token = localStorage.getItem('token');
 // API Base URL: liest aus config.js (BACKEND_URL = Render-URL), sonst relativ
 const API_URL = (window.BACKEND_URL || '') + '/api';
 
+// HTML-Escaping gegen Stored XSS: alle nutzergenerierten Inhalte (Posts,
+// Kommentare, Profilfelder) MÜSSEN hierdurch, bevor sie via innerHTML
+// in die Seite geschrieben werden.
+function escapeHtml(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[ch]));
+}
+
 // DOM Elemente
 const loginPage = document.getElementById('login-page');
 const registerPage = document.getElementById('register-page');
@@ -180,14 +193,14 @@ async function renderPosts() {
     container.innerHTML = posts.map(post => `
       <div class="post">
         <div class="post-header">
-          <div class="post-avatar">${post.user.emoji}</div>
+          <div class="post-avatar">${escapeHtml(post.user.emoji)}</div>
           <div class="post-info">
-            <h4>${post.user.name}</h4>
-            <p>@${post.user.username}</p>
+            <h4>${escapeHtml(post.user.name)}</h4>
+            <p>@${escapeHtml(post.user.username)}</p>
           </div>
         </div>
-        <p class="post-text">${post.text}</p>
-        ${post.image ? `<img src="${post.image}" class="post-image" alt="Post Image">` : ''}
+        <p class="post-text">${escapeHtml(post.text)}</p>
+        ${post.image ? `<img src="${escapeHtml(post.image)}" class="post-image" alt="Post Image">` : ''}
         <div class="post-actions">
           <button class="action-btn" onclick="likePost('${post._id}')">❤️ ${post.likes.length}</button>
           <button class="action-btn">💬 ${post.comments.length}</button>
@@ -300,7 +313,7 @@ async function renderUserPosts() {
       ? '<p style="text-align:center; color:#888; padding:20px">Noch keine Posts</p>'
       : posts.map(post => `
         <div class="post">
-          <p class="post-text">${post.text}</p>
+          <p class="post-text">${escapeHtml(post.text)}</p>
           <div class="post-actions">
             <button class="action-btn">❤️ ${post.likes.length}</button>
             <button class="action-btn">💬 ${post.comments.length}</button>
