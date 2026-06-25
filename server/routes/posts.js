@@ -57,6 +57,10 @@ router.put('/like/:id', auth, async (req, res) => {
   try {
     const post = await Post.findById(req.params.id);
 
+    if (!post) {
+      return res.status(404).json({ msg: 'Post nicht gefunden' });
+    }
+
     // Überprüfen, ob Post bereits geliked wurde
     if (post.likes.some(like => like.toString() === req.user.id)) {
       return res.status(400).json({ msg: 'Post bereits geliked' });
@@ -76,6 +80,10 @@ router.put('/unlike/:id', auth, async (req, res) => {
   try {
     const post = await Post.findById(req.params.id);
 
+    if (!post) {
+      return res.status(404).json({ msg: 'Post nicht gefunden' });
+    }
+
     // Überprüfen, ob Post nicht geliked wurde
     if (!post.likes.some(like => like.toString() === req.user.id)) {
       return res.status(400).json({ msg: 'Post wurde noch nicht geliked' });
@@ -94,7 +102,13 @@ router.put('/unlike/:id', auth, async (req, res) => {
 router.post('/comment/:id', auth, async (req, res) => {
   try {
     const { text } = req.body;
+    if (typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ msg: 'Kommentartext erforderlich' });
+    }
     const post = await Post.findById(req.params.id);
+    if (!post) {
+      return res.status(404).json({ msg: 'Post nicht gefunden' });
+    }
     post.comments.unshift({ user: req.user.id, text });
     await post.save();
     res.json(post.comments);

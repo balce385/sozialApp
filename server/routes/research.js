@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const auth = require('../middleware/auth');
+const { writeLimiter } = require('../middleware/rateLimit');
 const {
   LibraryItem,
   CaseStudy,
@@ -60,11 +61,16 @@ router.get('/flashcards', async (req, res) => {
   }
 });
 
-// Eigene Lernkarte erstellen (ohne Login – App ist öffentlich zugänglich)
-router.post('/flashcards', async (req, res) => {
+// Eigene Lernkarte erstellen (ohne Login – App ist öffentlich zugänglich).
+// writeLimiter begrenzt Spam; Längen-/Typprüfung verhindert Müll-Einträge.
+router.post('/flashcards', writeLimiter, async (req, res) => {
   const { question, answer } = req.body;
-  if (!question || !answer) {
+  if (typeof question !== 'string' || typeof answer !== 'string' ||
+      !question.trim() || !answer.trim()) {
     return res.status(400).json({ msg: 'Frage und Antwort erforderlich.' });
+  }
+  if (question.length > 500 || answer.length > 2000) {
+    return res.status(400).json({ msg: 'Frage oder Antwort ist zu lang.' });
   }
   try {
     const card = new Flashcard({
