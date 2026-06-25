@@ -6,11 +6,11 @@ This file documents the codebase structure, development conventions, and workflo
 
 ## Project Overview
 
-**SozialApp** is a social networking platform tailored for students of *Soziale Arbeit* (Social Work) in Germany. It combines a Twitter-like social feed with integrated academic tools: a research library, case-study browser, flashcard system with a Pomodoro timer, citation generator, grade calculator, and a mentoring/networking section.
+**SozialApp** is a social networking platform tailored for students of *Soziale Arbeit* (Social Work) in Germany. It combines a Twitter-like social feed with integrated academic tools: a research library, case-study browser, flashcard system with a Pomodoro timer, citation generator, grade calculator, an AI writing helper, and a mentoring/networking section.
 
-The project specification is fully documented in `sozialapp.md`. The actual implementation files still need to be scaffolded from that specification.
+The original product specification lives in `sozialapp.md`. **The app is now fully implemented and deployed** — code is the source of truth; `sozialapp.md` is historical context only.
 
-**Language note:** The project domain, comments, and variable names frequently use German (e.g., `ergebnis` = outcome, `dauer` = duration, `verfuegbar` = available).
+**Language note:** The domain, comments, and many variable names are German (e.g., `ergebnis` = outcome, `dauer` = duration, `verfuegbar` = available, `formulierung` = phrasing). Keep new comments in German to match.
 
 ---
 
@@ -18,49 +18,59 @@ The project specification is fully documented in `sozialapp.md`. The actual impl
 
 | Item | Status |
 |---|---|
-| Specification document | `sozialapp.md` (complete) |
-| Backend source files | Not yet created |
-| Frontend source files | Not yet created |
-| Tests | Not configured |
-| Deployment | Planned: Heroku |
-
-When implementing, always derive ground truth from `sozialapp.md`.
+| Backend (Express + Mongoose) | Implemented — `server/` |
+| Frontend (vanilla JS PWA) | Implemented — `client/` |
+| AI writing helper | Implemented — `server/routes/gemini.js` (3-provider fallback) |
+| Security hardening | Implemented (helmet, rate limiting, CORS allowlist, XSS escaping) |
+| Tests | Not configured (`npm test` exits 1) |
+| Deployment | **Render** (backend, full app) + **IONOS** (static client mirror) |
 
 ---
 
-## Planned Directory Structure
+## Architecture
+
+Single Node/Express app serves the API **and** the static client. The server starts independently of the DB (so it never crashes on a bad/missing `MONGODB_URI`), then connects to MongoDB and auto-seeds an empty database. The client is a framework-free PWA (service worker + manifest) that talks to the same origin (`BACKEND_URL = ''`).
 
 ```
 /sozialApp
-├── client/                    # Vanilla JS frontend
-│   ├── index.html             # Auth + social feed page
+├── client/                 # Vanilla JS PWA frontend
+│   ├── index.html          # Auth + social feed page (SPA entry)
+│   ├── app.js              # Feed logic: auth, posts, likes, comments, follow
 │   ├── style.css
-│   ├── app.js                 # Main frontend logic
-│   ├── research.html          # Research & learning tools page
+│   ├── research.html       # Research & learning tools page
+│   ├── research.js         # Library, cases, flashcards+Pomodoro, citations, grades, AI helper
 │   ├── research.css
-│   ├── research.js
-│   └── assets/                # Images and icons
+│   ├── config.js           # window.BACKEND_URL ('' = same-origin)
+│   ├── darkmode.js         # Theme toggle
+│   ├── sw.js               # Service worker (offline cache; bump version to bust)
+│   ├── manifest.json       # PWA manifest
+│   └── assets/             # Icons (192/512 png, svg)
 │
-├── server/                    # Node.js / Express backend
-│   ├── server.js              # Entry point; starts server, connects DB
-│   ├── app.js                 # Express app setup; mounts routes
+├── server/                 # Node.js / Express backend
+│   ├── server.js           # Entry: starts server, connects DB, auto-seed
+│   ├── app.js              # Express setup: helmet, CORS allowlist, routes, static, SPA fallback
+│   ├── seed.js             # Seed data (run via `npm run seed` or auto on empty DB)
 │   ├── models/
-│   │   ├── User.js
-│   │   ├── Post.js
-│   │   └── Research.js        # LibraryItem, CaseStudy, Flashcard, Group, Mentor, Resource
+│   │   ├── User.js         # User
+│   │   ├── Post.js         # Post (+ embedded comments)
+│   │   └── Research.js     # LibraryItem, CaseStudy, Flashcard, Group, Mentor, Resource
 │   ├── routes/
-│   │   ├── auth.js            # /api/auth
-│   │   ├── posts.js           # /api/posts
-│   │   ├── research.js        # /api/research
-│   │   └── users.js           # /api/users
-│   ├── middleware/
-│   │   └── auth.js            # JWT verification middleware
-│   └── config/                # Reserved for config helpers
+│   │   ├── auth.js         # /api/auth   (register, login)
+│   │   ├── posts.js        # /api/posts  (feed CRUD, likes, comments)
+│   │   ├── research.js     # /api/research (library, cases, flashcards, groups, mentors, resources)
+│   │   ├── users.js        # /api/users  (profile, follow)
+│   │   └── gemini.js       # /api/gemini (AI writing helper, 3-provider fallback)
+│   └── middleware/
+│       ├── auth.js         # JWT verification (x-auth-token header)
+│       └── rateLimit.js    # authLimiter / aiLimiter / writeLimiter
 │
 ├── package.json
-├── .env                       # Never committed — see Environment Variables
-├── sozialapp.md               # Full project specification
-└── CLAUDE.md                  # This file
+├── .env.example            # Template — copy to .env (never commit .env)
+├── render.yaml             # Render backend service definition
+├── Procfile                # web: npm start
+├── .ionos.yaml             # IONOS static deploy (document-root /client)
+├── sozialapp.md            # Original spec (historical)
+└── CLAUDE.md               # This file
 ```
 
 ---
@@ -70,68 +80,74 @@ When implementing, always derive ground truth from `sozialapp.md`.
 ### Backend
 | Package | Version | Purpose |
 |---|---|---|
-| Node.js | LTS | Runtime |
 | Express | ^4.18.2 | HTTP framework |
 | Mongoose | ^7.0.3 | MongoDB ODM |
-| bcryptjs | ^2.4.3 | Password hashing (12 salt rounds) |
-| jsonwebtoken | ^9.0.0 | JWT auth (1 h expiry) |
-| cors | ^2.8.5 | Cross-origin headers |
-| dotenv | ^16.0.3 | `.env` loading |
+| bcryptjs | ^2.4.3 | Password hashing |
+| jsonwebtoken | ^9.0.0 | JWT auth |
+| helmet | ^7.1.0 | Security headers (CSP off until inline handlers removed) |
+| express-rate-limit | ^7.4.0 | Brute-force / cost / spam limiting |
+| express-validator + validator | ^7 / ^13.9 | Input validation |
+| cors | ^2.8.5 | CORS allowlist via `ALLOWED_ORIGINS` |
+| @google/generative-ai | ^0.24.0 | Gemini (AI helper) |
 | multer | ^1.4.5-lts.1 | File uploads |
-| validator | ^13.9.0 | Input validation |
-| nodemon | ^2.0.22 | Dev auto-reload |
+| dotenv | ^16.0.3 | `.env` loading |
+| nodemon (dev) | ^2.0.22 | Auto-reload |
+
+Node `>=18`, npm `>=9`.
 
 ### Frontend
-- HTML5 + CSS3 + **Vanilla JavaScript** (no framework)
-- Fetch API for HTTP calls
-- `localStorage` for JWT persistence
+HTML5 + CSS3 + **vanilla JS** (no framework). Fetch API for HTTP, `localStorage` for the JWT, service worker for offline/PWA.
 
 ---
 
 ## Environment Variables
 
-Create a `.env` file in the project root (never commit it):
+Copy `.env.example` → `.env` (never commit `.env`). On Render set these under *Environment*; on IONOS under *Umgebungsvariablen*.
 
-```
-PORT=5000
-MONGODB_URI=mongodb+srv://<user>:<pass>@cluster.mongodb.net/sozialapp
-JWT_SECRET=<long-random-secret>
-```
+| Var | Required | Notes |
+|---|---|---|
+| `MONGODB_URI` | yes | MongoDB Atlas connection string |
+| `JWT_SECRET` | yes | ≥32 random chars |
+| `ALLOWED_ORIGINS` | prod | Comma-separated CORS allowlist; empty = allow all (dev only, logs a warning) |
+| `PORT` | no | Defaults to 5000; set by host in prod |
+| `NODE_ENV` | no | `production` in prod |
+| `FORCE_RESEED` | no | `true` wipes + reseeds DB on boot |
+| `GEMINI_API_KEY` / `GROQ_API_KEY` | no | AI helper falls back to Pollinations.ai (no key) if absent |
 
 ---
 
 ## Development Scripts
 
 ```bash
-npm install          # Install dependencies
-npm run dev          # Start with nodemon (development)
-npm start            # Start with node (production)
+npm install        # Install dependencies
+npm run dev        # Start with nodemon (development)
+npm start          # Start with node (production)
+npm run seed       # Manually (re)seed the database
 ```
 
-The dev server runs on `http://localhost:5000` by default.
+Dev server: `http://localhost:5000` — serves both API and client. Health check: `GET /health`.
 
 ---
 
 ## API Reference
 
-**Base URL (local):** `http://localhost:5000/api`  
-**Base URL (production):** `https://sozialapp-backend.herokuapp.com/api`  
+**Base URL:** same origin + `/api` (client uses `BACKEND_URL=''`).
 **Auth header:** `x-auth-token: <jwt>`
 
-### Auth (`/api/auth`)
+### Auth (`/api/auth`) — rate-limited (authLimiter: 20 / 15 min)
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | POST | `/register` | — | Register new user |
-| POST | `/login` | — | Login; returns JWT |
+| POST | `/login` | — | Login; returns `{ token }` |
 
 ### Posts (`/api/posts`)
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| GET | `/` | ✓ | All posts |
+| GET | `/` | ✓ | Feed |
 | POST | `/` | ✓ | Create post |
 | DELETE | `/:id` | ✓ owner | Delete post |
-| PUT | `/like/:id` | ✓ | Like post |
-| PUT | `/unlike/:id` | ✓ | Unlike post |
+| PUT | `/like/:id` | ✓ | Like |
+| PUT | `/unlike/:id` | ✓ | Unlike |
 | POST | `/comment/:id` | ✓ | Add comment |
 
 ### Users (`/api/users`)
@@ -139,19 +155,23 @@ The dev server runs on `http://localhost:5000` by default.
 |---|---|---|---|
 | GET | `/me` | ✓ | Own profile |
 | PUT | `/me` | ✓ | Update profile |
-| GET | `/:username/posts` | — | User's posts |
-| PUT | `/follow/:id` | ✓ | Follow user |
-| PUT | `/unfollow/:id` | ✓ | Unfollow user |
+| GET | `/:username/posts` | — | A user's posts |
+| PUT | `/follow/:id` | ✓ | Follow |
+| PUT | `/unfollow/:id` | ✓ | Unfollow |
 
 ### Research (`/api/research`)
-| Method | Path | Auth | Query params |
-|---|---|---|---|
-| GET | `/library` | — | `category`, `search` |
-| GET | `/cases` | — | `category` |
-| GET | `/flashcards` | — | — |
-| GET | `/groups` | — | — |
-| GET | `/mentors` | — | — |
-| GET | `/resources` | — | — |
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/library` | `category`, `search` query params |
+| GET | `/cases` | `category` |
+| GET | `/flashcards` | — |
+| POST | `/flashcards` | Public create — rate-limited (writeLimiter: 30 / h) + length/type validated |
+| GET | `/groups` / `/mentors` / `/resources` | — |
+
+### AI helper (`/api/gemini`) — rate-limited (aiLimiter: 10 / min)
+| Method | Path | Description |
+|---|---|---|
+| POST | `/formulierung` | Rephrase/assist text. Provider fallback chain → Gemini → Groq (`llama-3.1-8b-instant`) → Pollinations.ai |
 
 ---
 
@@ -159,79 +179,56 @@ The dev server runs on `http://localhost:5000` by default.
 
 ### User
 ```js
-{ name, username (unique), email (unique), password (hashed),
-  bio, emoji, profilePicture,
-  followers: [ObjectId], following: [ObjectId], createdAt }
+{ name, username (unique), email (unique), password (bcrypt-hashed),
+  bio, emoji, profilePicture, followers: [ObjectId], following: [ObjectId], createdAt }
 ```
-Pre-save hook: bcrypt hash with 12 rounds. Instance method: `comparePassword(plain)`.
 
 ### Post
 ```js
-{ user: ObjectId, text, image,
-  likes: [ObjectId],
-  comments: [{ user: ObjectId, text, createdAt }],
-  createdAt }
+{ user: ObjectId, text, image, likes: [ObjectId],
+  comments: [{ user, text, createdAt }], createdAt }
 ```
 
-### Research models (all in `Research.js`)
-- **LibraryItem:** `title, author, year, category, publisher, description, pages`
-- **CaseStudy:** `title, category, alter, emoji, situation, problem, intervention, ergebnis, dauer`
-- **Flashcard:** `question, answer`
-- **Group:** `name, members, icon, topic`
-- **Mentor:** `name, fach, emoji, verfuegbar (Boolean)`
-- **Resource:** `icon, name, desc, link`
+### Research models (all exported from `Research.js`)
+- **LibraryItem** — `title, author, year, category, publisher, description, pages`
+- **CaseStudy** — `title, category, alter, emoji, situation, problem, intervention, ergebnis, dauer`
+- **Flashcard** — `question, answer`
+- **Group** — `name, members, icon, topic`
+- **Mentor** — `name, fach, emoji, verfuegbar`
+- **Resource** — `icon, name, desc, link`
+
+---
+
+## Security (see PR "Security hardening")
+
+- **Stored XSS:** all user content is escaped before `innerHTML` in `client/app.js`.
+- **Helmet** headers on; **CSP intentionally off** until inline `onclick` handlers are removed (follow-up).
+- **CORS allowlist** via `ALLOWED_ORIGINS`; **NoSQL operator injection** guarded with `isString` checks on auth.
+- **Rate limits:** `authLimiter` (20/15min), `aiLimiter` (10/min), `writeLimiter` (30/h).
+- `trust proxy = 1` for correct client IP behind Render/IONOS; JSON body capped at 1mb.
 
 ---
 
 ## Code Conventions
 
-### General
-- **Naming:** camelCase for variables/functions, PascalCase for model/class names, lowercase for route files.
-- **Async:** Use `async/await` throughout; wrap route handlers in try/catch.
-- **Error responses:** JSON `{ msg: '...' }` with appropriate HTTP status codes (400 client error, 401 unauthenticated, 403 forbidden, 404 not found, 500 server error).
-- **Comments:** Written in German to match the existing codebase.
+- **Naming:** camelCase vars/functions, PascalCase models, lowercase route files. Comments in German.
+- **Async:** `async/await` with try/catch in every route handler; error responses `{ msg }` with proper status (400/401/403/404/500).
+- **Routing:** each file uses `express.Router()`, mounted in `server/app.js`. Protected routes apply `middleware/auth.js`. Static + SPA catch-all are mounted **after** the API routes.
+- **Frontend:** global state at top of each script; `getElementById`; template literals for HTML (escape user content!); after editing `sw.js` cache, bump its version to force refresh.
 
-### Backend
-- Each route file uses `express.Router()` and is mounted in `server/app.js`.
-- Protected routes import and apply `middleware/auth.js` per-route or per-router.
-- Models export a single Mongoose model; `Research.js` exports multiple named models.
-
-### Frontend
-- Global state variables declared at the top of each script (`currentUser`, `token`, `API_URL`).
-- DOM queries use `getElementById()`.
-- Template literals generate dynamic HTML.
-- Functions are bound directly to HTML element `onclick` attributes or via `addEventListener`.
-- `API_URL` constant: `https://sozialapp-backend.herokuapp.com/api` (change for local dev).
-
-### Authentication flow
-1. `POST /api/auth/login` → server returns `{ token }`.
-2. Client stores token in `localStorage.setItem('token', token)`.
-3. All protected requests include header `x-auth-token: <token>`.
-4. `middleware/auth.js` calls `jwt.verify()` and attaches `req.user = { id }`.
+### Auth flow
+`POST /api/auth/login` → `{ token }` → `localStorage.setItem('token', …)` → send `x-auth-token` header → `middleware/auth.js` verifies and sets `req.user`.
 
 ---
 
 ## Testing
 
-No test suite is currently configured. The `test` script in `package.json` exits with an error.
-
-When adding tests:
-- Recommended framework: **Jest** with **supertest** for API integration tests.
-- Place test files under `server/__tests__/` or co-located as `*.test.js`.
-- Run with `npm test`.
-
----
-
-## Key Source of Truth
-
-All implementation details (full source code for every file) live in **`sozialapp.md`**. Before creating or editing any source file, consult that document for the canonical implementation. The file is structured as consecutive code blocks without explicit section headers — match content by recognizable identifiers (e.g., `mongoose.Schema`, `express.Router`, `const app = express()`).
+No suite configured. When adding: **Jest + supertest** for API integration tests under `server/__tests__/`, run via `npm test` (replace the placeholder script).
 
 ---
 
 ## Git Workflow
 
-- Default development branch: `claude/add-claude-documentation-6NuaD`
-- Main branch: `main`
-- Commit messages in English, imperative mood (e.g., `Add User model`, `Fix JWT expiry`).
-- Never commit `.env` or files containing secrets.
-- Push with: `git push -u origin <branch-name>`
+- Main branch: `main`. Feature branches off `main`; open a PR (don't push straight to `main`).
+- Commit messages in English/German, imperative mood. Never commit `.env` or secrets.
+- Deploys: pushing `main` deploys backend on Render; IONOS static deploy-on-push mirrors `/client`.
