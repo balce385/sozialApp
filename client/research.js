@@ -1,817 +1,587 @@
-// Globale Variablen
-let currentCardIndex = 0;
-let cardFlipped = false;
-let timerInterval = null;
-let timerMinutes = 25;
-let timerSeconds = 0;
-let timerRunning = false;
-let allCards = [];
+// ── Konfiguration ──────────────────────────────────────────────────────────
+const GEMINI_KEY = 'AIzaSyDvQZ0_q0Md5132C3cW7ECxA0096H5cbzY';
+const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${GEMINI_KEY}`;
 
-// API Base URL: liest aus config.js (BACKEND_URL = Render-URL), sonst relativ
-const API_URL = (window.BACKEND_URL || '') + '/api';
+// ── Auth-Schutz ────────────────────────────────────────────────────────────
+if (!localStorage.getItem('sz_current_user')) {
+  window.location.href = 'index.html';
+}
 
-// DOM Elemente
-const libraryResults = document.getElementById('library-results');
-const caseResults = document.getElementById('case-results');
-const flashcard = document.getElementById('flashcard-inner');
-const cardQuestion = document.getElementById('card-question');
-const cardAnswer = document.getElementById('card-answer');
-const cardCounter = document.getElementById('card-counter');
-const timerDisplay = document.getElementById('timer-display');
-const groupsContainer = document.getElementById('groups-container');
-const mentorsContainer = document.getElementById('mentors-container');
-const resourcesGrid = document.getElementById('resources-grid');
+// ── Hilfsfunktionen ────────────────────────────────────────────────────────
+function logout() {
+  localStorage.removeItem('sz_current_user');
+  window.location.href = 'index.html';
+}
 
-// Bibliothek durchsuchen
-async function searchLibrary() {
-  const searchTerm = document.getElementById('lib-search').value;
-  const activeBtn = document.querySelector('.filter-btn.active');
-  const category = activeBtn ? activeBtn.dataset.category : 'all';
+function escapeHTML(str) {
+  return String(str || '')
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
 
-  try {
-    const params = new URLSearchParams();
-    if (searchTerm) params.append('search', searchTerm);
-    if (category && category !== 'all') params.append('category', category);
+function renderMarkdown(text) {
+  return String(text || '')
+    .replace(/^## (.+)$/gm,  '<h2>$1</h2>')
+    .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g,   '<em>$1</em>')
+    .replace(/\n/g, '<br>');
+}
 
-    const response = await fetch(`${API_URL}/research/library?${params.toString()}`);
-    const items = await response.json();
-
-    if (!response.ok) {
-      throw new Error(items.msg || 'Bibliotheksdaten konnten nicht geladen werden');
-    }
-
-    renderLibraryItems(items);
-  } catch (err) {
-    console.error(err);
-    alert(err.message);
+function setLaden(btnId, laden, origText = '') {
+  const btn = document.getElementById(btnId);
+  if (!btn) return;
+  if (laden) {
+    btn.dataset.origText = origText || btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Wird verarbeitet…';
+  } else {
+    btn.disabled = false;
+    btn.innerHTML = origText || btn.dataset.origText || btn.innerHTML;
   }
 }
 
-// Bibliothekselemente rendern
-function renderLibraryItems(items) {
-  libraryResults.innerHTML = items.length === 0
-    ? '<p style="text-align:center;color:#888;padding:20px">Keine Einträge gefunden</p>'
-    : items.map(item => `
-      <div class="library-card">
-        <h3>${item.title}</h3>
-        <p><strong>Autor:</strong> ${item.author} (${item.year})</p>
-        <p><strong>Verlag:</strong> ${item.publisher}</p>
-        <p><strong>Kategorie:</strong> ${getCategoryName(item.category)}</p>
-        <p>${item.description}</p>
-        <p><small>${item.pages} Seiten</small></p>
-        <div class="library-links">
-          ${item.freeLink ? `<a href="${item.freeLink}" target="_blank" rel="noopener noreferrer" class="lib-btn lib-btn-free">📖 Kostenlos lesen</a>` : ''}
-          ${item.link ? `<a href="${item.link}" target="_blank" rel="noopener noreferrer" class="lib-btn lib-btn-info">ℹ️ Infos & Kauf</a>` : ''}
-        </div>
-      </div>
-    `).join('');
-}
+// ── GEMINI REST API ────────────────────────────────────────────────────────
+const SYSTEM_PROMPT = `Du bist ein akademischer Assistent, spezialisiert auf Soziale Arbeit in Deutschland.
+Antworte immer auf Deutsch. Schreibe professionell und präzise. Verwende korrekte Fachbegriffe.`;
 
-// Kategorie-Name abrufen
-function getCategoryName(category) {
-  const categories = {
-    'sozialarbeit': 'Soziale Arbeit',
-    'psychologie': 'Psychologie',
-    'recht': 'Recht',
-    'methoden': 'Methoden'
-  };
-  return categories[category] || category;
-}
+async function geminiAnfrage(prompt, verlauf = []) {
+  const contents = verlauf.map(v => ({
+    role:  v.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: v.content }]
+  }));
+  contents.push({ role: 'user', parts: [{ text: prompt }] });
 
-// Bibliothek filtern
-function filterLib(category) {
-  document.querySelectorAll('.filter-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.category === category);
+  const res = await fetch(GEMINI_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents,
+      generationConfig: { temperature: 0.7, maxOutputTokens: 2048 }
+    })
   });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error?.message || `API-Fehler ${res.status}`);
+  }
+  const daten = await res.json();
+  return daten.candidates?.[0]?.content?.parts?.[0]?.text || '';
+}
+
+// ── TAB-NAVIGATION ─────────────────────────────────────────────────────────
+function showTab(name) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  document.querySelector(`.tab[onclick="showTab('${name}')"]`)?.classList.add('active');
+  document.getElementById(`${name}-tab`)?.classList.add('active');
+  ({ bibliothek: searchLibrary, datenbanken: ladeDatenbankListe,
+     fallstudien: () => loadCaseStudies(), tools: loadFlashcards,
+     netzwerk: () => { loadGroups(); loadMentors(); },
+     ressourcen: loadResources, ki: () => {} })[name]?.();
+}
+
+// ── BIBLIOTHEK ─────────────────────────────────────────────────────────────
+const BIBLIOTHEK = [
+  { title:'Grundriss Soziale Arbeit', author:'Thole, W.', year:2012, category:'sozialarbeit', publisher:'VS Verlag', description:'Standardwerk – Einführung in Geschichte, Theorie und Praxis.', pages:1064 },
+  { title:'Einführung in die Soziale Arbeit', author:'Galuske, M.', year:2011, category:'sozialarbeit', publisher:'Juventa', description:'Klassische Einführung mit Überblick über Methoden, Handlungsfelder und Theorien.', pages:368 },
+  { title:'Klinische Sozialarbeit', author:'Pauls, H.', year:2011, category:'sozialarbeit', publisher:'Beltz Juventa', description:'Theorie und Praxis klinischer Sozialarbeit im Gesundheitswesen.', pages:336 },
+  { title:'Sozialgesetzbuch VIII – Kinder- und Jugendhilfe', author:'Münder, J. et al.', year:2022, category:'recht', publisher:'Nomos', description:'Kommentar zum SGB VIII mit allen aktuellen Änderungen durch das KJSG.', pages:1200 },
+  { title:'Soziale Arbeit als Menschenrechtsprofession', author:'Staub-Bernasconi, S.', year:2007, category:'sozialarbeit', publisher:'Haupt', description:'Begründung Sozialer Arbeit als internationale Menschenrechtsprofession.', pages:312 },
+  { title:'Entwicklungspsychologie', author:'Oerter, R. & Montada, L.', year:2008, category:'psychologie', publisher:'Beltz', description:'Standardwerk der Entwicklungspsychologie – Lebensspanne und Entwicklungsaufgaben.', pages:1064 },
+  { title:'Systemische Soziale Arbeit', author:'Pantucek-Eisenbacher, P.', year:2019, category:'methoden', publisher:'Beltz Juventa', description:'Systemtheoretische Grundlagen und ihre Anwendung in der Sozialen Arbeit.', pages:248 },
+  { title:'Motivierende Gesprächsführung', author:'Miller, W. R. & Rollnick, S.', year:2015, category:'methoden', publisher:'Lambertus', description:'Motivational Interviewing für Beratung und Therapie.', pages:456 }
+];
+
+function getCategoryName(cat) {
+  return { sozialarbeit:'Soziale Arbeit', psychologie:'Psychologie', recht:'Recht', methoden:'Methoden' }[cat] || cat;
+}
+
+function searchLibrary() {
+  const suche    = (document.getElementById('lib-search')?.value || '').toLowerCase();
+  const aktiv    = document.querySelector('.filter-btn.active');
+  const category = aktiv ? aktiv.dataset.category : 'all';
+  let items = BIBLIOTHEK;
+  if (category && category !== 'all') items = items.filter(i => i.category === category);
+  if (suche) items = items.filter(i =>
+    i.title.toLowerCase().includes(suche) || i.author.toLowerCase().includes(suche) ||
+    i.description.toLowerCase().includes(suche));
+  document.getElementById('library-results').innerHTML = items.length === 0
+    ? '<p class="leer">Keine Bücher gefunden.</p>'
+    : items.map(item => `
+        <div class="library-card">
+          <span class="badge">${getCategoryName(item.category)}</span>
+          <h3>${escapeHTML(item.title)}</h3>
+          <p><strong>Autor:</strong> ${escapeHTML(item.author)} (${item.year})</p>
+          <p><strong>Verlag:</strong> ${escapeHTML(item.publisher)}</p>
+          <p>${escapeHTML(item.description)}</p>
+          <p><small>${item.pages} Seiten</small></p>
+        </div>`).join('');
+}
+
+function filterLib(btn) {
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
   searchLibrary();
 }
 
-// Fallstudien laden
-async function loadCaseStudies() {
+// ── ONLINE-DATENBANKEN ─────────────────────────────────────────────────────
+let aktivDB = 'openalex', dbSeite = 1;
+
+const DB_INFO = {
+  openalex:        { info:'<strong>OpenAlex</strong> — 200+ Mio. Werke, komplett kostenlos.<br><span class="tipp">💡 Suche: "Soziale Arbeit", "SGB VIII", "social work"</span>' },
+  semanticscholar: { info:'<strong>Semantic Scholar</strong> — KI-gestützte Suche, Zitationsanalyse.<br><span class="tipp">💡 Ideal für englischsprachige Paper.</span>' },
+  crossref:        { info:'<strong>CrossRef</strong> — DOI-Auflösung & Metadaten für 140+ Mio. Werke.<br><span class="tipp">💡 Gut zum Verifizieren von Zitationsangaben.</span>' }
+};
+
+const DATENBANK_LISTE = [
+  { name:'OpenAlex',         url:'https://openalex.org',                             beschreibung:'200+ Mio. Werke, kostenlos.',                fokus:'Allgemein',          sprache:'EN/DE', kostenlos:true,  api:true,  tipp:'Bester Einstieg.' },
+  { name:'Semantic Scholar', url:'https://www.semanticscholar.org',                  beschreibung:'KI-gestützte Suche, Zitationsanalyse.',      fokus:'Allgemein',          sprache:'EN',    kostenlos:true,  api:true  },
+  { name:'CrossRef',         url:'https://www.crossref.org',                         beschreibung:'DOI-Auflösung für 140+ Mio. Werke.',         fokus:'Allgemein',          sprache:'EN/DE', kostenlos:true,  api:true  },
+  { name:'SSOAR',            url:'https://www.ssoar.info',                           beschreibung:'Open-Access Sozialwissenschaften.',           fokus:'Sozialwissenschaft', sprache:'DE',    kostenlos:true,  api:false },
+  { name:'BASE',             url:'https://www.base-search.net',                      beschreibung:'350+ Mio. Open-Access-Dokumente.',            fokus:'Interdisziplinär',   sprache:'Multi', kostenlos:true,  api:false },
+  { name:'DOAJ',             url:'https://doaj.org',                                 beschreibung:'Peer-reviewte Open-Access-Journals.',         fokus:'Peer-Review',        sprache:'Multi', kostenlos:true,  api:false },
+  { name:'DZI SoLit',        url:'https://www.dzi.de/solit/',                        beschreibung:'Spezialdatenbank Soziale Arbeit.',            fokus:'Soziale Arbeit',     sprache:'DE',    kostenlos:false, api:false },
+  { name:'FIS Bildung',      url:'https://www.fachportal-paedagogik.de/fis_bildung', beschreibung:'Fachinformationssystem Bildung.',             fokus:'Bildung',            sprache:'DE',    kostenlos:true,  api:false },
+  { name:'socialnet',        url:'https://www.socialnet.de',                         beschreibung:'Fachinformationen Soziale Arbeit.',           fokus:'Soziale Arbeit',     sprache:'DE',    kostenlos:true,  api:false },
+  { name:'DBSH',             url:'https://www.dbsh.de',                              beschreibung:'Berufsverband – Ethikkodex & Publikationen.', fokus:'Berufsverband',      sprache:'DE',    kostenlos:true,  api:false }
+];
+
+function switchDB(db, btn) {
+  aktivDB = db;
+  document.querySelectorAll('.db-tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  const suchArea   = document.getElementById('db-search-area');
+  const infoBox    = document.getElementById('db-filter-info');
+  const uebersicht = document.getElementById('uebersicht-area');
+  const results    = document.getElementById('db-results');
+  const pag        = document.getElementById('db-pagination');
+  if (db === 'uebersicht') {
+    suchArea.style.display = 'none'; infoBox.style.display = 'none';
+    uebersicht.style.display = 'block'; results.innerHTML = ''; pag.innerHTML = '';
+    ladeDatenbankListe(); return;
+  }
+  suchArea.style.display = 'flex'; infoBox.style.display = 'block';
+  uebersicht.style.display = 'none'; infoBox.innerHTML = DB_INFO[db]?.info || '';
+  results.innerHTML = ''; pag.innerHTML = ''; dbSeite = 1;
+}
+
+function invertedAbstract(inv) {
+  if (!inv) return '';
+  const pos = {};
+  for (const [w, positions] of Object.entries(inv)) for (const p of positions) pos[p] = w;
+  return Object.keys(pos).sort((a,b) => a-b).map(k => pos[k]).join(' ');
+}
+
+async function searchDB(seite = 1) {
+  const q = document.getElementById('db-search').value.trim();
+  if (!q) { alert('Bitte einen Suchbegriff eingeben.'); return; }
+  dbSeite = seite;
+  const results = document.getElementById('db-results');
+  const pag     = document.getElementById('db-pagination');
+  results.innerHTML = '<p class="loading">🔍 Suche läuft…</p>';
+  pag.innerHTML = '';
   try {
-    const response = await fetch(`${API_URL}/research/cases`);
-    const cases = await response.json();
-
-    if (!response.ok) {
-      throw new Error(cases.msg || 'Fallstudien konnten nicht geladen werden');
+    let daten;
+    if (aktivDB === 'openalex') {
+      const r = await fetch(`https://api.openalex.org/works?search=${encodeURIComponent(q)}&per-page=15&page=${seite}&mailto=sozialapp@example.com`);
+      if (!r.ok) throw new Error(`OpenAlex Fehler ${r.status}`);
+      const d = await r.json();
+      daten = { gesamt: d.meta?.count || 0, ergebnisse: (d.results||[]).map(w => ({
+        titel: w.title||'—',
+        autoren: (w.authorships||[]).map(a=>a.author?.display_name).filter(Boolean).slice(0,3).join(', '),
+        jahr: w.publication_year, quelle: w.primary_location?.source?.display_name||'',
+        doi: w.doi||'', oa_url: w.open_access?.oa_url||'',
+        abstract: invertedAbstract(w.abstract_inverted_index).slice(0,300)
+      })) };
+    } else if (aktivDB === 'semanticscholar') {
+      const r = await fetch(`https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(q)}&limit=15&fields=title,authors,year,journal,externalIds,openAccessPdf,citationCount,abstract`);
+      if (!r.ok) throw new Error(`Semantic Scholar Fehler ${r.status}`);
+      const d = await r.json();
+      daten = { gesamt: d.total||0, ergebnisse: (d.data||[]).map(p => ({
+        titel: p.title||'—', autoren: (p.authors||[]).map(a=>a.name).slice(0,3).join(', '),
+        jahr: p.year, quelle: p.journal?.name||'', doi: p.externalIds?.DOI||'',
+        pdf_url: p.openAccessPdf?.url||'', zitiert: p.citationCount,
+        abstract: (p.abstract||'').slice(0,300)
+      })) };
+    } else if (aktivDB === 'crossref') {
+      const r = await fetch(`https://api.crossref.org/works?query=${encodeURIComponent(q)}&rows=15&mailto=sozialapp@example.com`);
+      if (!r.ok) throw new Error(`CrossRef Fehler ${r.status}`);
+      const d = await r.json();
+      daten = { gesamt: d.message?.['total-results']||0, ergebnisse: (d.message?.items||[]).map(item => ({
+        titel: Array.isArray(item.title) ? item.title[0] : (item.title||'—'),
+        autoren: (item.author||[]).map(a=>[a.family,a.given].filter(Boolean).join(', ')).slice(0,3).join('; '),
+        jahr: item.published?.['date-parts']?.[0]?.[0]||'', quelle: item['container-title']?.[0]||'',
+        doi: item.DOI||'', abstract: (item.abstract||'').replace(/<[^>]+>/g,'').slice(0,300)
+      })) };
     }
-
-    renderCaseStudies(cases);
+    renderDBResults(daten, seite);
   } catch (err) {
-    console.error(err);
-    alert(err.message);
+    results.innerHTML = `<p class="error">Fehler: ${err.message}</p>`;
   }
 }
 
-// Fallstudien rendern
-function renderCaseStudies(cases) {
-  caseResults.innerHTML = cases.map(caseItem => `
-    <div class="case-card">
-      <div class="case-header">
-        <h3>${caseItem.title}</h3>
-        <span class="case-emoji">${caseItem.emoji}</span>
+function renderDBResults(daten, seite) {
+  const results = document.getElementById('db-results');
+  const pag     = document.getElementById('db-pagination');
+  const liste   = daten.ergebnisse || [];
+  if (liste.length === 0) { results.innerHTML = '<p class="leer">Keine Ergebnisse gefunden.</p>'; return; }
+  results.innerHTML = `<p style="color:var(--text-soft);font-size:.85rem;margin-bottom:12px">${(daten.gesamt||0).toLocaleString('de')} Ergebnisse gefunden</p>`
+    + liste.map(item => {
+      const doi    = item.doi || '';
+      const doiUrl = doi.startsWith('http') ? doi : doi ? `https://doi.org/${doi}` : '';
+      const pdfUrl = item.oa_url || item.pdf_url || '';
+      return `<div class="db-result-card">
+        <h4>${escapeHTML(item.titel||'—')}</h4>
+        <p class="meta">${escapeHTML(item.autoren||'')} ${item.jahr?`(${item.jahr})`:''} ${item.quelle?`• ${escapeHTML(item.quelle)}`:''}</p>
+        ${item.abstract?`<p class="abstract">${escapeHTML(item.abstract)}…</p>`:''}
+        <div class="links">
+          ${doiUrl?`<a href="${escapeHTML(doiUrl)}" target="_blank" rel="noopener">DOI</a>`:''}
+          ${pdfUrl?`<a href="${escapeHTML(pdfUrl)}" target="_blank" rel="noopener" class="oa-badge">📄 Open Access</a>`:''}
+          ${item.zitiert!=null?`<span class="zitiert-badge">📊 ${item.zitiert} Zitate</span>`:''}
+        </div>
+      </div>`;
+    }).join('');
+  const gesamtSeiten = Math.min(Math.ceil((daten.gesamt||0)/15), 10);
+  if (gesamtSeiten > 1) {
+    pag.innerHTML = '';
+    if (seite > 1) { const b=document.createElement('button'); b.className='pag-btn'; b.textContent='← Zurück'; b.onclick=()=>searchDB(seite-1); pag.appendChild(b); }
+    const info=document.createElement('span'); info.style.cssText='padding:8px 16px;color:var(--text-soft);font-size:.85rem'; info.textContent=`Seite ${seite} von ${gesamtSeiten}`; pag.appendChild(info);
+    if (seite < gesamtSeiten) { const b=document.createElement('button'); b.className='pag-btn'; b.textContent='Weiter →'; b.onclick=()=>searchDB(seite+1); pag.appendChild(b); }
+  }
+}
+
+function ladeDatenbankListe() {
+  const container = document.getElementById('db-liste-container');
+  if (!container) return;
+  container.innerHTML = DATENBANK_LISTE.map(db => `
+    <div class="db-liste-card">
+      <h4><a href="${escapeHTML(db.url)}" target="_blank" rel="noopener">${escapeHTML(db.name)} ↗</a></h4>
+      <p class="desc">${escapeHTML(db.beschreibung)}</p>
+      <div class="tags">
+        <span class="tag">${escapeHTML(db.fokus)}</span>
+        <span class="tag">${escapeHTML(db.sprache)}</span>
+        ${db.kostenlos?'<span class="tag gruen">✓ Kostenlos</span>':'<span class="tag">Hochschullizenz</span>'}
+        ${db.api?'<span class="tag gruen">API-Suche</span>':''}
       </div>
-      <p><strong>Kategorie:</strong> ${caseItem.category}</p>
-      <p><strong>Alter:</strong> ${caseItem.alter}</p>
-      <p><strong>Situation:</strong> ${caseItem.situation}</p>
-      <p><strong>Problem:</strong> ${caseItem.problem}</p>
-      <p><strong>Intervention:</strong> ${caseItem.intervention}</p>
-      <p><strong>Ergebnis:</strong> ${caseItem.ergebnis}</p>
-      <p><small>Dauer: ${caseItem.dauer}</small></p>
-    </div>
-  `).join('');
+      ${db.tipp?`<p class="tipp-box">💡 ${escapeHTML(db.tipp)}</p>`:''}
+    </div>`).join('');
 }
 
-// Lernkarten laden
-async function loadFlashcards() {
-  try {
-    const response = await fetch(`${API_URL}/research/flashcards`);
-    const cards = await response.json();
+// ── FALLSTUDIEN ─────────────────────────────────────────────────────────────
+const FALLSTUDIEN = [
+  { title:'Schulverweigerung – Jugendlicher Kevin (15)', category:'jugend', alter:'15 Jahre', emoji:'🏫',
+    situation:'Kevin besucht seit 3 Monaten nicht mehr die Schule. Die Eltern sind überfordert.',
+    problem:'Schulverweigerung, soziale Isolation, familiäre Konflikte, Verdacht auf Mobbing.',
+    intervention:'Einzelberatung, systemische Familienberatung, Schulsozialarbeit, Clearing-Gespräch Jugendamt.',
+    ergebnis:'Schrittweise Wiedereingliederung nach Schulwechsel; familiäre Situation stabilisiert.', dauer:'6 Monate' },
+  { title:'Suchtproblematik – Erwachsener Marc (34)', category:'sucht', alter:'34 Jahre', emoji:'💊',
+    situation:'Marc ist seit 5 Jahren alkoholabhängig. Er hat seinen Job verloren und droht seine Wohnung zu verlieren.',
+    problem:'Alkoholabhängigkeit, drohende Obdachlosigkeit, soziale Isolation, Schulden.',
+    intervention:'Motivierende Gesprächsführung, Suchtberatungsstelle, Schuldnerberatung, Wohnerhalt.',
+    ergebnis:'Entwöhnungsbehandlung, Wohnsicherung, erste Entschuldung.', dauer:'8 Monate' },
+  { title:'Pflegefall – Rentnerin Hildegard (78)', category:'pflege', alter:'78 Jahre', emoji:'👵',
+    situation:'Hildegard lebt allein, zeigt Anzeichen von Demenz. Tochter wohnt 200 km entfernt.',
+    problem:'Beginnende Demenz, Selbstgefährdung, soziale Isolation, Überforderung Angehörige.',
+    intervention:'Pflegegutachten, ambulanter Pflegedienst, Tagesbetreuung, Angehörigenberatung.',
+    ergebnis:'Pflegegrad 2 bewilligt, stabile ambulante Versorgung.', dauer:'4 Monate' }
+];
 
-    if (!response.ok) {
-      throw new Error(cards.msg || 'Lernkarten konnten nicht geladen werden');
-    }
-
-    allCards = cards;
-    showCard(0, cards);
-  } catch (err) {
-    console.error(err);
-    alert(err.message);
-  }
+function loadCaseStudies(category = '') {
+  let cases = FALLSTUDIEN;
+  if (category && category !== 'all') cases = cases.filter(c => c.category === category);
+  document.getElementById('case-results').innerHTML = cases.length === 0
+    ? '<p class="leer">Keine Fallstudien gefunden.</p>'
+    : cases.map(c => `
+        <div class="case-card">
+          <div class="case-header"><h3>${escapeHTML(c.title)}</h3><span class="case-emoji">${c.emoji||'📋'}</span></div>
+          <p><strong>Kategorie:</strong> ${escapeHTML(c.category)}</p>
+          <p><strong>Alter:</strong> ${escapeHTML(c.alter)}</p>
+          <p><strong>Situation:</strong> ${escapeHTML(c.situation)}</p>
+          <p><strong>Problem:</strong> ${escapeHTML(c.problem)}</p>
+          <p><strong>Intervention:</strong> ${escapeHTML(c.intervention)}</p>
+          <p><strong>Ergebnis:</strong> ${escapeHTML(c.ergebnis)}</p>
+          <p><small>⏱ Dauer: ${escapeHTML(c.dauer)}</small></p>
+        </div>`).join('');
 }
 
-// Karte anzeigen
-function showCard(index, cards) {
-  if (!cards || cards.length === 0) return;
-
-  currentCardIndex = index;
-  cardQuestion.textContent = cards[index].question;
-  cardAnswer.textContent = cards[index].answer;
-  cardCounter.textContent = `${index + 1}/${cards.length}`;
-  flipCard(false);
+function filterCases(btn) {
+  document.querySelectorAll('#fallstudien-tab .filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  loadCaseStudies(btn.dataset.category);
 }
 
-// Nächste Karte
-function nextCard() {
-  if (allCards.length === 0) return;
-  const newIndex = (currentCardIndex + 1) % allCards.length;
-  showCard(newIndex, allCards);
+// ── KARTEIKARTEN ───────────────────────────────────────────────────────────
+const KARTEIKARTEN = [
+  { question:'Was ist die IFSW-Definition Sozialer Arbeit (2014)?', answer:'Soziale Arbeit fördert sozialen Wandel, Zusammenhalt sowie Stärkung von Menschen. Grundlage: Menschenrechte und soziale Gerechtigkeit.' },
+  { question:'Was ist das Subsidiaritätsprinzip?', answer:'Übergeordnete Instanzen sollen nur tätig werden, wenn untergeordnete die Aufgabe nicht selbst bewältigen können.' },
+  { question:'Was regelt § 8a SGB VIII?', answer:'Schutzauftrag bei Kindeswohlgefährdung: Jugendamt muss bei Hinweisen tätig werden, Hausbesuch, ggf. Einschaltung Familiengericht.' },
+  { question:'Was ist die lebensweltorientierte Soziale Arbeit (Thiersch)?', answer:'Soziale Arbeit setzt an den Alltagswelten der Menschen an. Ziel: Gelingendes Alltagsleben in Raum, Zeit und sozialen Bezügen.' },
+  { question:'Was ist der Capabilities-Ansatz (Sen/Nussbaum)?', answer:'Menschen sollen grundlegende Fähigkeiten entwickeln und nutzen können. Basis für gerechtigkeitsorientierte Soziale Arbeit.' },
+  { question:'Was ist Empowerment in der Sozialen Arbeit?', answer:'Stärkung der Selbstbestimmung von Klient*innen. Ressourcenorientierter Ansatz: Stärken statt Defizite betonen.' },
+  { question:'Was ist Case Management?', answer:'Koordination von Hilfsangeboten für komplexe Bedarfslagen. Phasen: Assessment → Zielvereinbarung → Planung → Durchführung → Monitoring → Evaluation.' },
+  { question:'Was ist der Unterschied zwischen SGB VIII und SGB XII?', answer:'SGB VIII: Kinder- und Jugendhilfe (bis 27 Jahre). SGB XII: Sozialhilfe für Erwachsene ohne ausreichende Mittel.' }
+];
+
+let alleKarten = [], aktuelleKarte = 0, karteUmgedreht = false;
+
+function loadFlashcards() { alleKarten = KARTEIKARTEN; zeigeKarte(0); }
+
+function zeigeKarte(index) {
+  if (!alleKarten.length) return;
+  aktuelleKarte = index; karteUmgedreht = false;
+  document.getElementById('flashcard-inner').classList.remove('flipped');
+  document.getElementById('card-question').textContent = alleKarten[index].question;
+  document.getElementById('card-answer').textContent   = alleKarten[index].answer;
+  document.getElementById('card-counter').textContent  = `${index+1} / ${alleKarten.length}`;
 }
 
-// Vorherige Karte
-function prevCard() {
-  if (allCards.length === 0) return;
-  const newIndex = (currentCardIndex - 1 + allCards.length) % allCards.length;
-  showCard(newIndex, allCards);
-}
+function flipCard() { karteUmgedreht=!karteUmgedreht; document.getElementById('flashcard-inner').classList.toggle('flipped'); }
+function nextCard() { zeigeKarte((aktuelleKarte+1) % alleKarten.length); }
+function prevCard() { zeigeKarte((aktuelleKarte-1+alleKarten.length) % alleKarten.length); }
 
-// Karte umdrehen
-function flipCard(flip) {
-  cardFlipped = flip !== undefined ? flip : !cardFlipped;
-  if (flashcard) {
-    flashcard.style.transform = cardFlipped ? 'rotateY(180deg)' : 'rotateY(0)';
-  }
-}
+// ── POMODORO-TIMER ─────────────────────────────────────────────────────────
+let timerInterval=null, timerSek=0, timerMin=25, timerLaeuft=false;
 
-// Timer starten
+function setTimerMinutes(min) { if (!timerLaeuft) { timerMin=parseInt(min)||25; timerSek=0; updateTimerDisplay(); } }
+
 function startTimer() {
-  if (timerRunning) return;
-
-  timerRunning = true;
+  if (timerLaeuft) return;
+  timerLaeuft = true;
   timerInterval = setInterval(() => {
-    if (timerSeconds === 0) {
-      if (timerMinutes === 0) {
-        resetTimer();
-        alert('Lernsession beendet! 🎉');
-        return;
-      }
-      timerMinutes--;
-      timerSeconds = 59;
-    } else {
-      timerSeconds--;
-    }
+    if (timerSek===0) {
+      if (timerMin===0) { clearInterval(timerInterval); timerLaeuft=false; alert('⏱️ Lernsession beendet!'); return; }
+      timerMin--; timerSek=59;
+    } else { timerSek--; }
     updateTimerDisplay();
   }, 1000);
 }
 
-// Timer stoppen
-function stopTimer() {
-  clearInterval(timerInterval);
-  timerRunning = false;
-}
-
-// Timer zurücksetzen
 function resetTimer() {
-  clearInterval(timerInterval);
-  timerRunning = false;
-  timerMinutes = 25;
-  timerSeconds = 0;
+  clearInterval(timerInterval); timerLaeuft=false;
+  timerMin=parseInt(document.getElementById('timer-min')?.value)||25; timerSek=0;
   updateTimerDisplay();
 }
 
-// Timer-Anzeige aktualisieren
 function updateTimerDisplay() {
-  if (timerDisplay) {
-    timerDisplay.textContent = `${timerMinutes.toString().padStart(2, '0')}:${timerSeconds.toString().padStart(2, '0')}`;
-  }
+  document.getElementById('timer-display').textContent =
+    `${String(timerMin).padStart(2,'0')}:${String(timerSek).padStart(2,'0')}`;
 }
 
-// Zitat generieren
+// ── ZITIERGENERATOR ────────────────────────────────────────────────────────
 function generateCitation() {
-  const type = document.getElementById('cite-type').value;
-  const author = document.getElementById('cite-author').value.trim();
-  const year = document.getElementById('cite-year').value.trim();
-  const title = document.getElementById('cite-title').value.trim();
-  const publisher = document.getElementById('cite-publisher').value.trim();
-
-  if (!author || !year || !title) {
-    alert('Bitte Autor, Jahr und Titel ausfüllen!');
-    return;
-  }
-
-  const apa = `${author} (${year}). ${title}. ${publisher}.`;
-
-  const result = document.getElementById('citation-result');
-  result.innerHTML = `<strong>APA Zitat:</strong><br>${apa}`;
+  const typ=document.getElementById('cite-type').value, autor=document.getElementById('cite-author').value.trim(),
+        jahr=document.getElementById('cite-year').value.trim(), titel=document.getElementById('cite-title').value.trim(),
+        verlag=document.getElementById('cite-publisher').value.trim(), ort=document.getElementById('cite-ort').value.trim();
+  if (!autor||!jahr||!titel) { alert('Bitte Autor, Jahr und Titel ausfüllen.'); return; }
+  let zitat = typ==='buch'
+    ? `${escapeHTML(autor)} (${jahr}). <em>${escapeHTML(titel)}</em>. ${ort?escapeHTML(ort)+': ':''}${escapeHTML(verlag)}.`
+    : typ==='artikel'
+    ? `${escapeHTML(autor)} (${jahr}). ${escapeHTML(titel)}. <em>${escapeHTML(verlag)}</em>.`
+    : `${escapeHTML(autor)} (${jahr}). ${escapeHTML(titel)}. In ${escapeHTML(verlag)}.`;
+  const result=document.getElementById('citation-result');
+  result.innerHTML=`<strong>APA-Zitat:</strong><br>${zitat}`;
   result.classList.add('show');
 }
 
-// Fall analysieren
-function analyzeFall() {
-  const name = document.getElementById('fall-name').value.trim();
-  const bereich = document.getElementById('fall-bereich').value;
-  const situation = document.getElementById('fall-situation').value.trim();
-  const ziele = document.getElementById('fall-ziele').value.trim();
+// ── NOTENRECHNER ───────────────────────────────────────────────────────────
+let notenListe = [];
 
-  if (!name || !situation || !ziele) {
-    alert('Bitte alle Felder ausfüllen!');
-    return;
-  }
+function addNote() {
+  const note=parseFloat(document.getElementById('note-input').value);
+  const gewicht=parseInt(document.getElementById('gewicht-input').value)||100;
+  if (isNaN(note)||note<1||note>5) { alert('Note muss zwischen 1.0 und 5.0 liegen.'); return; }
+  notenListe.push({ note, gewicht });
+  renderNotenListe();
+  document.getElementById('note-input').value='';
+  document.getElementById('gewicht-input').value='';
+}
 
-  const result = document.getElementById('fall-result');
-  result.innerHTML = `
-    <strong>Fallanalyse: ${name}</strong><br>
-    <strong>Bereich:</strong> ${bereich}<br>
-    <strong>Ausgangssituation:</strong> ${situation}<br>
-    <strong>Interventionsziele:</strong> ${ziele}<br>
-    <strong>Empfohlene Intervention:</strong> ${getIntervention(bereich)}
-  `;
+function renderNotenListe() {
+  document.getElementById('noten-liste').innerHTML = notenListe.map((n,i) =>
+    `<div class="noten-eintrag"><span>Note ${n.note.toFixed(1)}</span><span>Gewichtung ${n.gewicht}%</span>
+     <button onclick="notenListe.splice(${i},1);renderNotenListe()" style="background:none;border:none;cursor:pointer;color:#c62828">✕</button></div>`
+  ).join('') || '<p style="color:var(--text-soft);font-size:.85rem">Noch keine Noten hinzugefügt.</p>';
+}
+
+function berechneNoten() {
+  if (!notenListe.length) { alert('Bitte zuerst Noten hinzufügen.'); return; }
+  const gesGewicht=notenListe.reduce((s,n)=>s+n.gewicht,0);
+  const durchschnitt=notenListe.reduce((s,n)=>s+n.note*n.gewicht,0)/gesGewicht;
+  const result=document.getElementById('grade-result');
+  result.innerHTML=`<strong>Gewichteter Durchschnitt: ${durchschnitt.toFixed(2)}</strong><br>${notenListe.length} Note(n) · Gesamtgewichtung: ${gesGewicht}%`;
   result.classList.add('show');
 }
 
-// Intervention basierend auf Bereich vorschlagen
-function getIntervention(bereich) {
-  const interventions = {
-    'Kinder & Jugendhilfe': 'Einzelberatung, Familienberatung, Kooperation mit Schule, Jugendamt einbeziehen',
-    'Sozialhilfe': 'Sozialberatung, Hilfe zur Selbsthilfe, Behördenbegleitung',
-    'Suchtberatung': 'Motivierende Gesprächsführung, Entzugsbegleitung, Gruppentherapie',
-    'Flüchtlingshilfe': 'Dolmetscher, Sprachkurse, Traumaberatung, Behördenhilfe',
-    'Altenbetreuung': 'Pflegeberatung, Demenzbetreuung, Sozialraumorientierung',
-    'Schuldnerberatung': 'Schuldenanalyse, Haushaltsplanung, Verhandlung mit Gläubigern'
+// ── KI-ASSISTENT ───────────────────────────────────────────────────────────
+function switchKI(panel) {
+  document.querySelectorAll('.ki-tab').forEach(t=>t.classList.remove('active'));
+  document.querySelectorAll('.ki-panel').forEach(p=>p.classList.remove('active'));
+  document.querySelector(`.ki-tab[onclick="switchKI('${panel}')"]`)?.classList.add('active');
+  document.getElementById(`ki-${panel}`)?.classList.add('active');
+}
+
+async function formulierungshilfe() {
+  const text=document.getElementById('formul-text').value.trim();
+  const modus=document.getElementById('formul-modus').value;
+  if (!text) { alert('Bitte Text eingeben.'); return; }
+  setLaden('formul-btn', true);
+  document.getElementById('formul-result').style.display='none';
+  const anweisungen={
+    verbessern:'Verbessere sprachlich und stilistisch für akademisches Schreiben:',
+    umformulieren:'Formuliere vollständig um (gleicher Sinn, akademischer Stil):',
+    kuerzen:'Kürze auf das Wesentliche:',
+    erweitern:'Erweitere mit Fachbegriffen der Sozialen Arbeit:',
+    korrektorat:'Korrigiere Grammatik, Rechtschreibung und akademischen Stil:'
   };
-  return interventions[bereich] || 'Individuelle Beratung und Unterstützung';
-}
-
-// ===== QUIZ-MODUS =====
-let quizCards = [];
-let quizIndex = 0;
-let quizScore = 0;
-const QUIZ_COUNT = 10;
-
-function startQuiz() {
-  if (allCards.length < 4) {
-    alert('Mindestens 4 Lernkarten für den Quiz-Modus erforderlich.');
-    return;
-  }
-  quizCards = shuffle([...allCards]).slice(0, Math.min(QUIZ_COUNT, allCards.length));
-  quizIndex = 0;
-  quizScore = 0;
-  document.getElementById('quiz-start-view').style.display  = 'none';
-  document.getElementById('quiz-result-view').style.display = 'none';
-  document.getElementById('quiz-play-view').style.display   = 'block';
-  showQuizQuestion();
-}
-
-function showQuizQuestion() {
-  if (quizIndex >= quizCards.length) {
-    endQuiz(); return;
-  }
-  const card = quizCards[quizIndex];
-  const others = allCards.filter(c => c._id !== card._id);
-  const wrong = shuffle(others).slice(0, 3).map(c => c.answer);
-  const options = shuffle([card.answer, ...wrong]);
-
-  document.getElementById('quiz-progress').textContent = `Frage ${quizIndex + 1}/${quizCards.length}`;
-  document.getElementById('quiz-question').textContent = card.question;
-
-  document.getElementById('quiz-options').innerHTML = options.map(opt => `
-    <button class="quiz-option" onclick="answerQuiz(this, '${CSS.escape(opt)}', '${CSS.escape(card.answer)}')">
-      ${opt}
-    </button>
-  `).join('');
-}
-
-function answerQuiz(btn, chosen, correct) {
-  const decoded = s => s.replace(/\\./g, c => c[1]);
-  const isCorrect = chosen === correct;
-  if (isCorrect) { quizScore++; btn.classList.add('correct'); }
-  else { btn.classList.add('wrong'); }
-
-  // Richtige Antwort grün markieren
-  document.querySelectorAll('.quiz-option').forEach(b => {
-    b.disabled = true;
-    if (b.textContent.trim() === quizCards[quizIndex].answer) b.classList.add('correct');
-  });
-
-  setTimeout(() => { quizIndex++; showQuizQuestion(); }, 1200);
-}
-
-function endQuiz() {
-  document.getElementById('quiz-play-view').style.display   = 'none';
-  document.getElementById('quiz-result-view').style.display = 'block';
-  const pct = Math.round((quizScore / quizCards.length) * 100);
-  const emoji = pct >= 80 ? '🏆' : pct >= 60 ? '👍' : '📚';
-  document.getElementById('quiz-score').innerHTML =
-    `<div class="quiz-score-circle">${pct}%</div>
-     <p>${emoji} ${quizScore} von ${quizCards.length} richtig</p>
-     <p style="color:#888;font-size:0.85rem">${pct >= 80 ? 'Ausgezeichnet!' : pct >= 60 ? 'Gut gemacht – weiterüben!' : 'Noch etwas üben – du schaffst das!'}</p>`;
-}
-
-function shuffle(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-// ===== GESPRÄCHSPROTOKOLL =====
-function erstelleProtokoll() {
-  const datum    = document.getElementById('proto-datum').value;
-  const zeit     = document.getElementById('proto-zeit').value;
-  const art      = document.getElementById('proto-art').value;
-  const pseudo   = document.getElementById('proto-pseudonym').value.trim();
-  const ort      = document.getElementById('proto-ort').value.trim();
-  const inhalt   = document.getElementById('proto-inhalt').value.trim();
-  const schritte = document.getElementById('proto-schritte').value.trim();
-
-  if (!pseudo || !inhalt) {
-    alert('Bitte mindestens Klient und Gesprächsinhalt ausfüllen.');
-    return;
-  }
-
-  const d = datum ? new Date(datum).toLocaleDateString('de-DE') : '—';
-  const result = document.getElementById('proto-result');
-
-  result.innerHTML = `
-    <div class="proto-header">GESPRÄCHSPROTOKOLL</div>
-    <table class="proto-table">
-      <tr><td>Datum</td><td>${d}${zeit ? ', ' + zeit + ' Uhr' : ''}</td></tr>
-      <tr><td>Art</td><td>${art}</td></tr>
-      <tr><td>Klient</td><td>${pseudo}</td></tr>
-      ${ort ? `<tr><td>Ort</td><td>${ort}</td></tr>` : ''}
-    </table>
-    <div class="proto-section"><strong>Gesprächsinhalt</strong><p>${inhalt.replace(/\n/g,'<br>')}</p></div>
-    ${schritte ? `<div class="proto-section"><strong>Nächste Schritte</strong><p>${schritte.replace(/\n/g,'<br>')}</p></div>` : ''}
-    <div class="proto-footer">Erstellt: ${new Date().toLocaleDateString('de-DE')}</div>
-  `;
-  result.classList.add('show');
-  document.getElementById('proto-print-btn').style.display = 'inline-block';
-}
-
-function protokollDrucken() {
-  const content = document.getElementById('proto-result').innerHTML;
-  const w = window.open('', '_blank');
-  w.document.write(`<html><head><title>Protokoll</title><style>
-    body{font-family:Arial,sans-serif;padding:30px;color:#111;max-width:700px;margin:auto}
-    .proto-header{font-size:1.2rem;font-weight:bold;text-align:center;margin-bottom:16px;text-transform:uppercase;letter-spacing:1px}
-    .proto-table{width:100%;border-collapse:collapse;margin-bottom:16px}
-    .proto-table td{padding:6px 10px;border:1px solid #ccc;font-size:0.9rem}
-    .proto-table td:first-child{font-weight:bold;width:120px;background:#f5f5f5}
-    .proto-section{margin-bottom:14px}
-    .proto-section strong{display:block;margin-bottom:4px;border-bottom:1px solid #ccc;padding-bottom:3px}
-    .proto-section p{font-size:0.9rem;line-height:1.6;margin:0}
-    .proto-footer{font-size:0.8rem;color:#888;margin-top:20px;text-align:right}
-    @media print{body{padding:10px}}
-  </style></head><body>${content}</body></html>`);
-  w.document.close();
-  w.print();
-}
-
-// ===== HILFEPLAN =====
-function erstelleHilfeplan() {
-  const name       = document.getElementById('hp-name').value.trim();
-  const geb        = document.getElementById('hp-geb').value.trim();
-  const datum      = document.getElementById('hp-datum').value;
-  const bezug      = document.getElementById('hp-bezug').value.trim();
-  const fachkraft  = document.getElementById('hp-fachkraft').value.trim();
-  const problem    = document.getElementById('hp-problem').value.trim();
-  const ressourcen = document.getElementById('hp-ressourcen').value.trim();
-  const ziele      = document.getElementById('hp-ziele').value.trim();
-  const massnahmen = document.getElementById('hp-massnahmen').value.trim();
-  const hilfeform  = document.getElementById('hp-hilfeform').value.trim();
-  const pruefung   = document.getElementById('hp-pruefung').value;
-
-  if (!name || !problem || !ziele) {
-    alert('Bitte mindestens Klient, Problemlage und Ziele ausfüllen.');
-    return;
-  }
-
-  const fmt = v => v ? new Date(v).toLocaleDateString('de-DE') : '—';
-  const result = document.getElementById('hp-result');
-
-  result.innerHTML = `
-    <div class="proto-header">HILFEPLAN § 36 SGB VIII</div>
-    <table class="proto-table">
-      <tr><td>Klient</td><td>${name}</td></tr>
-      ${geb ? `<tr><td>Geburtsdatum</td><td>${geb}</td></tr>` : ''}
-      ${bezug ? `<tr><td>Bezugsperson</td><td>${bezug}</td></tr>` : ''}
-      ${fachkraft ? `<tr><td>Fachkraft</td><td>${fachkraft}</td></tr>` : ''}
-      <tr><td>Datum</td><td>${fmt(datum)}</td></tr>
-      ${hilfeform ? `<tr><td>Hilfeform</td><td>${hilfeform}</td></tr>` : ''}
-    </table>
-    <div class="proto-section"><strong>Problemlage und Ausgangssituation</strong><p>${problem.replace(/\n/g,'<br>')}</p></div>
-    ${ressourcen ? `<div class="proto-section"><strong>Stärken und Ressourcen</strong><p>${ressourcen.replace(/\n/g,'<br>')}</p></div>` : ''}
-    <div class="proto-section"><strong>Vereinbarte Ziele</strong><p>${ziele.replace(/\n/g,'<br>')}</p></div>
-    ${massnahmen ? `<div class="proto-section"><strong>Maßnahmen und Hilfsangebote</strong><p>${massnahmen.replace(/\n/g,'<br>')}</p></div>` : ''}
-    <div class="proto-footer">Überprüfungstermin: ${fmt(pruefung)} &nbsp;|&nbsp; Erstellt: ${new Date().toLocaleDateString('de-DE')}</div>
-  `;
-  result.classList.add('show');
-  document.getElementById('hp-print-btn').style.display = 'inline-block';
-}
-
-function hilfeplanDrucken() {
-  const content = document.getElementById('hp-result').innerHTML;
-  const w = window.open('', '_blank');
-  w.document.write(`<html><head><title>Hilfeplan</title><style>
-    body{font-family:Arial,sans-serif;padding:30px;color:#111;max-width:700px;margin:auto}
-    .proto-header{font-size:1.2rem;font-weight:bold;text-align:center;margin-bottom:16px;text-transform:uppercase;letter-spacing:1px}
-    .proto-table{width:100%;border-collapse:collapse;margin-bottom:16px}
-    .proto-table td{padding:6px 10px;border:1px solid #ccc;font-size:0.9rem}
-    .proto-table td:first-child{font-weight:bold;width:140px;background:#f5f5f5}
-    .proto-section{margin-bottom:14px}
-    .proto-section strong{display:block;margin-bottom:4px;border-bottom:1px solid #ccc;padding-bottom:3px}
-    .proto-section p{font-size:0.9rem;line-height:1.6;margin:0}
-    .proto-footer{font-size:0.8rem;color:#888;margin-top:20px;border-top:1px solid #ccc;padding-top:8px}
-    @media print{body{padding:10px}}
-  </style></head><body>${content}</body></html>`);
-  w.document.close();
-  w.print();
-}
-
-// Eigene Lernkarte erstellen (ohne Login)
-async function createFlashcard() {
-  const question = document.getElementById('new-card-question').value.trim();
-  const answer = document.getElementById('new-card-answer').value.trim();
-  const msg = document.getElementById('card-save-msg');
-
-  if (!question || !answer) {
-    msg.textContent = 'Bitte Frage und Antwort ausfüllen.';
-    msg.className = 'save-msg error';
-    return;
-  }
-
   try {
-    const response = await fetch(`${API_URL}/research/flashcards`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question, answer })
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.msg);
-
-    document.getElementById('new-card-question').value = '';
-    document.getElementById('new-card-answer').value = '';
-    msg.textContent = '✓ Karte gespeichert!';
-    msg.className = 'save-msg success';
-    setTimeout(() => { msg.textContent = ''; }, 3000);
-
-    await loadFlashcards();
-  } catch (err) {
-    msg.textContent = 'Fehler: ' + err.message;
-    msg.className = 'save-msg error';
-  }
+    const ergebnis=await geminiAnfrage(`${anweisungen[modus]||anweisungen.verbessern}\n\n---\n${text}\n---\n\nNur den überarbeiteten Text, ohne Erklärungen.`);
+    document.getElementById('formul-output').innerHTML=renderMarkdown(ergebnis);
+    document.getElementById('formul-result').style.display='block';
+  } catch(err) { alert('KI-Fehler: '+err.message); }
+  finally { setLaden('formul-btn', false, '🤖 KI überarbeiten lassen'); }
 }
 
-// Fachtext vereinfachen
-async function vereinfacheText() {
-  const text = document.getElementById('vereinfach-text').value.trim();
-  if (!text) { alert('Bitte Text einfügen.'); return; }
-
-  const btn = document.getElementById('vereinfach-btn');
-  const result = document.getElementById('vereinfach-result');
-  btn.disabled = true;
-  btn.textContent = '⏳ Wird vereinfacht…';
-  result.classList.remove('show');
-
+async function kiFallanalyse() {
+  const name=document.getElementById('ki-fall-name').value.trim();
+  const bereich=document.getElementById('ki-fall-bereich').value;
+  const situation=document.getElementById('ki-fall-situation').value.trim();
+  const hintergrund=document.getElementById('ki-fall-hintergrund').value.trim();
+  const ziele=document.getElementById('ki-fall-ziele').value.trim();
+  if (!name||!situation||!ziele) { alert('Bitte Name, Situation und Ziele ausfüllen.'); return; }
+  setLaden('fall-btn', true);
+  document.getElementById('fall-result').style.display='none';
+  const prompt=`Professionelle Fallanalyse:\n**Fall:** ${name}\n**Arbeitsfeld:** ${bereich}\n**Situation:** ${situation}\n**Hintergrund:** ${hintergrund||'N/A'}\n**Ziele:** ${ziele}\n\n## 1. Problemanalyse\n## 2. Ressourcenanalyse\n## 3. Empfohlene Interventionen\n## 4. Kooperationspartner\n## 5. Rechtliche Grundlagen\n## 6. Nächste Schritte`;
   try {
-    const response = await fetch(`${API_URL}/gemini/formulierung`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        aufgabe: 'Erkläre diesen Fachtext oder Gesetzestext in einfacher, verständlicher Sprache für Studierende der Sozialen Arbeit im 1.–4. Semester. Nutze Alltagssprache, erkläre Fachbegriffe, gib ein konkretes Beispiel aus der Praxis.',
-        kontext: text
-      })
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.msg);
-    result.innerHTML = `<strong>Vereinfachte Erklärung:</strong><br><br>${data.text.replace(/\n/g, '<br>')}`;
-    result.classList.add('show');
-  } catch (err) {
-    result.innerHTML = `<strong style="color:#c0392b">Hinweis:</strong> ${err.message}`;
-    result.classList.add('show');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '📖 Vereinfachen';
-  }
+    const analyse=await geminiAnfrage(prompt);
+    document.getElementById('fall-output').innerHTML=renderMarkdown(analyse);
+    document.getElementById('fall-result').style.display='block';
+  } catch(err) { alert('KI-Fehler: '+err.message); }
+  finally { setLaden('fall-btn', false, '🤖 Fallanalyse erstellen'); }
 }
 
-// Hausarbeits-Assistent
-async function hausarbeitsAssistent() {
-  const thema = document.getElementById('hausarbeit-thema').value.trim();
-  const aufgabe = document.getElementById('hausarbeit-aufgabe').value;
-  if (!thema) { alert('Bitte Thema eingeben.'); return; }
-
-  const btn = document.getElementById('hausarbeit-btn');
-  const result = document.getElementById('hausarbeit-result');
-  btn.disabled = true;
-  btn.textContent = '⏳ Wird erstellt…';
-  result.classList.remove('show');
-
+async function kiRecherche() {
+  const frage=document.getElementById('recherche-frage').value.trim();
+  const kontext=document.getElementById('recherche-kontext').value.trim();
+  if (!frage) { alert('Bitte eine Frage eingeben.'); return; }
+  setLaden('recherche-btn', true);
+  document.getElementById('recherche-result').style.display='none';
+  const prompt=`Recherchefrage Soziale Arbeit:\n**Frage:** ${frage}\n**Kontext:** ${kontext||'Allgemein'}\n\n## Kernaussagen\n## Fachlicher Hintergrund\n## Wichtige Fachbegriffe\n## Empfohlene Quellen (SSOAR, OpenAlex, BASE, DOAJ)`;
   try {
-    const response = await fetch(`${API_URL}/gemini/formulierung`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        aufgabe: `${aufgabe} für eine wissenschaftliche Hausarbeit im Studiengang Soziale Arbeit (Bachelor-Niveau, Deutschland). Nutze Fachsprache der Sozialen Arbeit, beziehe dich auf relevante Theorien, Gesetze und aktuelle Diskurse.`,
-        kontext: `Thema der Hausarbeit: ${thema}`
-      })
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.msg);
-    result.innerHTML = `<strong>${aufgabe.split(' ').slice(0,3).join(' ')}…</strong><br><br>${data.text.replace(/\n/g, '<br>')}`;
-    result.classList.add('show');
-  } catch (err) {
-    result.innerHTML = `<strong style="color:#c0392b">Hinweis:</strong> ${err.message}`;
-    result.classList.add('show');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '✍️ Generieren';
-  }
+    const antwort=await geminiAnfrage(prompt);
+    document.getElementById('recherche-output').innerHTML=renderMarkdown(antwort);
+    document.getElementById('recherche-result').style.display='block';
+  } catch(err) { alert('KI-Fehler: '+err.message); }
+  finally { setLaden('recherche-btn', false, '🤖 Recherche starten'); }
 }
 
-// Falldiagnose mit Gemini KI
-async function falldiagnoseKI() {
-  const situation = document.getElementById('diagnose-situation').value.trim();
-  const bereich = document.getElementById('diagnose-bereich').value;
+let chatVerlauf = [];
 
-  if (!situation) {
-    alert('Bitte die Fallsituation beschreiben.');
+async function chatSenden() {
+  const input=document.getElementById('chat-input');
+  const nachricht=input.value.trim();
+  if (!nachricht) return;
+  input.value='';
+  chatVerlauf.push({ role:'user', content:nachricht });
+  renderChatVerlauf();
+  try {
+    const antwort=await geminiAnfrage(nachricht, chatVerlauf.slice(0,-1).slice(-18));
+    chatVerlauf.push({ role:'assistant', content:antwort });
+  } catch(err) {
+    chatVerlauf.push({ role:'assistant', content:`⚠️ Fehler: ${err.message}` });
+  }
+  renderChatVerlauf();
+}
+
+function renderChatVerlauf() {
+  const verlaufDiv=document.getElementById('chat-verlauf');
+  if (chatVerlauf.length===0) {
+    verlaufDiv.innerHTML='<p style="color:var(--text-soft);font-size:.85rem;text-align:center;padding:20px">Stelle eine Frage zur Sozialen Arbeit…</p>';
     return;
   }
-
-  const btn = document.getElementById('diagnose-btn');
-  const result = document.getElementById('diagnose-result');
-
-  btn.disabled = true;
-  btn.textContent = '⏳ Wird analysiert…';
-  result.innerHTML = '';
-  result.classList.remove('show');
-
-  try {
-    const response = await fetch(`${API_URL}/gemini/formulierung`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        aufgabe: `Analysiere diesen Sozialarbeitsfall aus dem Bereich "${bereich}" und gib strukturierte Empfehlungen: 1) Hauptprobleme benennen, 2) passende Methoden und Interventionen vorschlagen, 3) mögliche Hilfsangebote nennen, 4) nächste konkrete Schritte empfehlen.`,
-        kontext: situation
-      })
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) throw new Error(data.msg || 'Anfrage fehlgeschlagen');
-
-    result.innerHTML = `<strong>KI-Fallanalyse:</strong><br><br>${data.text.replace(/\n/g, '<br>')}`;
-    result.classList.add('show');
-  } catch (err) {
-    console.error(err);
-    result.innerHTML = `<strong style="color:#c0392b">Hinweis:</strong> ${err.message}`;
-    result.classList.add('show');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '🔍 Analyse starten';
-  }
+  verlaufDiv.innerHTML=chatVerlauf.map(msg=>`
+    <div class="chat-msg ${msg.role==='user'?'user':'ki'}">
+      ${msg.role==='user'?escapeHTML(msg.content):renderMarkdown(msg.content)}
+    </div>`).join('');
+  verlaufDiv.scrollTop=verlaufDiv.scrollHeight;
 }
 
-// Formulierungshilfe mit Gemini KI
-async function geminiFormulierung() {
-  const kontext = document.getElementById('gemini-kontext').value.trim();
-  const aufgabe = document.getElementById('gemini-aufgabe').value;
+function chatLeeren() { chatVerlauf=[]; renderChatVerlauf(); }
 
-  if (!kontext) {
-    alert('Bitte den Kontext/die Situation beschreiben.');
-    return;
-  }
-
-  const btn = document.getElementById('gemini-btn');
-  const result = document.getElementById('gemini-result');
-
-  btn.disabled = true;
-  btn.textContent = '⏳ Wird generiert…';
-  result.innerHTML = '';
-  result.classList.remove('show');
-
-  try {
-    const response = await fetch(`${API_URL}/gemini/formulierung`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kontext, aufgabe })
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.msg || 'KI-Anfrage fehlgeschlagen');
-    result.innerHTML = `<strong>Formulierungsvorschlag:</strong><br><br>${data.text.replace(/\n/g, '<br>')}`;
-    result.classList.add('show');
-  } catch (err) {
-    console.error(err);
-    result.innerHTML = `<strong style="color:#c0392b">Hinweis:</strong> ${err.message}`;
-    result.classList.add('show');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '✨ Formulierung generieren';
-  }
+async function kopiereText(elementId) {
+  const el=document.getElementById(elementId);
+  try { await navigator.clipboard.writeText(el.innerText||el.textContent); alert('Text kopiert! 📋'); }
+  catch { alert('Bitte manuell kopieren (Strg+A, Strg+C).'); }
 }
 
-// Noten berechnen
-function calculateGrade() {
-  const exams = parseInt(document.getElementById('exam-count').value);
-  const weight = parseInt(document.getElementById('exam-weight').value);
-  const grade = parseFloat(document.getElementById('exam-grade').value);
+document.getElementById('formul-text')?.addEventListener('input', function() {
+  document.getElementById('formul-count').textContent=`${this.value.length} / 3000`;
+});
 
-  if (isNaN(exams) || isNaN(weight) || isNaN(grade)) {
-    alert('Bitte gültige Werte eingeben!');
-    return;
-  }
+// ── NETZWERK ───────────────────────────────────────────────────────────────
+const LERNGRUPPEN = [
+  { name:'Kinder- und Jugendhilfe Studis', members:34, icon:'👶', topic:'SGB VIII, Fallarbeit, Praktika' },
+  { name:'Sozialrecht & SGB',              members:22, icon:'⚖️', topic:'Sozialgesetzbücher, Leistungsansprüche' },
+  { name:'Sucht & Drogen',                 members:18, icon:'🔵', topic:'Suchtberatung, Harm Reduction, MI' },
+  { name:'Wissenschaftliches Schreiben',   members:41, icon:'✍️', topic:'Hausarbeiten, Bachelorarbeit, APA' }
+];
 
-  const average = grade;
+const MENTOREN = [
+  { name:'Prof. Dr. Müller',       fach:'Sozialrecht & Sozialpolitik', emoji:'👨‍🏫', verfuegbar:true  },
+  { name:'Dipl. Soz.päd. Schmidt', fach:'Kinder- und Jugendhilfe',    emoji:'👩‍🏫', verfuegbar:true  },
+  { name:'Prof. Dr. Wagner',       fach:'Sozialarbeitswissenschaft',   emoji:'🧑‍🏫', verfuegbar:false },
+  { name:'M.A. Richter',           fach:'Sucht & Gesundheit',         emoji:'👩‍⚕️', verfuegbar:true  }
+];
 
-  const result = document.getElementById('grade-result');
-  result.innerHTML = `
-    <strong>Berechnung:</strong><br>
-    ${exams} Prüfungen × ${weight}% Gewichtung<br>
-    Durchschnittsnote: ${average.toFixed(2)}
-  `;
-  result.classList.add('show');
-}
-
-// Netzwerk-Gruppen laden
-async function loadGroups() {
-  try {
-    const response = await fetch(`${API_URL}/research/groups`);
-    const groups = await response.json();
-
-    if (!response.ok) {
-      throw new Error(groups.msg || 'Gruppen konnten nicht geladen werden');
-    }
-
-    renderGroups(groups);
-  } catch (err) {
-    console.error(err);
-    alert(err.message);
-  }
-}
-
-// Gruppen rendern
-function renderGroups(groups) {
-  groupsContainer.innerHTML = groups.map(group => `
+function loadGroups() {
+  document.getElementById('groups-container').innerHTML = LERNGRUPPEN.map(g => `
     <div class="group-card">
-      <div class="group-icon">${group.icon}</div>
-      <div class="group-info">
-        <h3>${group.name}</h3>
-        <p>${group.members} Mitglieder • ${group.topic}</p>
-      </div>
+      <div class="group-icon">${g.icon}</div>
+      <div class="group-info"><h4>${escapeHTML(g.name)}</h4><p>${g.members} Mitglieder · ${escapeHTML(g.topic)}</p></div>
       <button class="join-btn">Beitreten</button>
-    </div>
-  `).join('');
+    </div>`).join('');
 }
 
-// Mentoren laden
-async function loadMentors() {
-  try {
-    const response = await fetch(`${API_URL}/research/mentors`);
-    const mentors = await response.json();
-
-    if (!response.ok) {
-      throw new Error(mentors.msg || 'Mentoren konnten nicht geladen werden');
-    }
-
-    renderMentors(mentors);
-  } catch (err) {
-    console.error(err);
-    alert(err.message);
-  }
-}
-
-// Mentoren rendern
-function renderMentors(mentors) {
-  mentorsContainer.innerHTML = mentors.map(mentor => `
+function loadMentors() {
+  document.getElementById('mentors-container').innerHTML = MENTOREN.map(m => `
     <div class="mentor-card">
-      <div class="mentor-emoji">${mentor.emoji}</div>
+      <div class="mentor-emoji">${m.emoji}</div>
       <div class="mentor-info">
-        <h3>${mentor.name}</h3>
-        <p>${mentor.fach}</p>
-        <p>${mentor.verfuegbar ? '✅ Verfügbar' : '❌ Nicht verfügbar'}</p>
+        <h4>${escapeHTML(m.name)}</h4><p>${escapeHTML(m.fach)}</p>
+        <p class="mentor-status ${m.verfuegbar?'gruen':'rot'}">${m.verfuegbar?'● Verfügbar':'● Nicht verfügbar'}</p>
       </div>
-      ${mentor.verfuegbar
-        ? `<button class="contact-btn" onclick="contactMentor('${mentor.name}')">Kontakt</button>`
-        : `<button class="contact-btn" disabled>Nicht verfügbar</button>`}
-    </div>
-  `).join('');
+      <button class="contact-btn" ${!m.verfuegbar?'disabled':''} onclick="${m.verfuegbar?`kontaktMentor('${escapeHTML(m.name)}')`:''}">${m.verfuegbar?'Kontakt':'N/A'}</button>
+    </div>`).join('');
 }
 
-// Mentor kontaktieren
-function contactMentor(name) {
-  alert(`Kontaktanfrage an ${name} gesendet! ✉️`);
+function kontaktMentor(name) { alert(`Kontaktanfrage an ${name} gesendet! ✉️`); }
+
+// ── RESSOURCEN ─────────────────────────────────────────────────────────────
+const RESSOURCEN = [
+  { icon:'🏛️', name:'DBSH',         desc:'Deutscher Berufsverband – Ethikkodex, Fachpublikationen',      link:'https://www.dbsh.de' },
+  { icon:'📖', name:'SSOAR',        desc:'Kostenlose Open-Access-Literatur zu Sozialwissenschaften',       link:'https://www.ssoar.info' },
+  { icon:'🔬', name:'OpenAlex',     desc:'200 Mio+ wissenschaftliche Werke kostenlos durchsuchen',         link:'https://openalex.org' },
+  { icon:'🌐', name:'socialnet.de', desc:'Fachinformationen, Stellenmarkt und Literaturtipps SA',          link:'https://www.socialnet.de' },
+  { icon:'📚', name:'FIS Bildung',  desc:'Fachinformationssystem Bildung – kostenlose Literaturdatenbank', link:'https://www.fachportal-paedagogik.de/fis_bildung' },
+  { icon:'🏥', name:'BZgA',         desc:'Bundeszentrale für gesundheitliche Aufklärung – Sucht, Gesundheit',link:'https://www.bzga.de' }
+];
+
+function loadResources() {
+  document.getElementById('resources-grid').innerHTML = RESSOURCEN.map(r => `
+    <div class="resource-card">
+      <div class="res-icon">${r.icon}</div>
+      <h4>${escapeHTML(r.name)}</h4>
+      <p>${escapeHTML(r.desc)}</p>
+      <a href="${escapeHTML(r.link)}" target="_blank" rel="noopener">Besuchen ↗</a>
+    </div>`).join('');
 }
 
-// Ressourcen laden
-async function loadResources() {
-  try {
-    const response = await fetch(`${API_URL}/research/resources`);
-    const resources = await response.json();
-
-    if (!response.ok) {
-      throw new Error(resources.msg || 'Ressourcen konnten nicht geladen werden');
-    }
-
-    renderResources(resources);
-  } catch (err) {
-    console.error(err);
-    alert(err.message);
-  }
-}
-
-// Ressourcen rendern (gruppiert nach Kategorie)
-function renderResources(resources) {
-  const categoryLabels = {
-    organisation: '🏢 Organisationen & Verbände',
-    literatur:    '📚 Kostenlose Fachliteratur & Repositorien',
-    recht:        '⚖️ Gesetze & Recht',
-    statistik:    '📊 Statistik & Forschungsdaten'
-  };
-
-  const order = ['literatur', 'recht', 'statistik', 'organisation'];
-
-  const grouped = {};
-  resources.forEach(r => {
-    const cat = r.category || 'organisation';
-    if (!grouped[cat]) grouped[cat] = [];
-    grouped[cat].push(r);
-  });
-
-  resourcesGrid.innerHTML = order
-    .filter(cat => grouped[cat] && grouped[cat].length > 0)
-    .map(cat => `
-      <div class="resource-category">
-        <h3 class="resource-category-title">${categoryLabels[cat] || cat}</h3>
-        <div class="resource-category-grid">
-          ${grouped[cat].map(resource => `
-            <div class="resource-card">
-              <div class="res-icon">${resource.icon}</div>
-              <h4>${resource.name}</h4>
-              <p>${resource.desc}</p>
-              <a href="${resource.link}" target="_blank" rel="noopener noreferrer">→ Öffnen</a>
-            </div>
-          `).join('')}
-        </div>
-      </div>
-    `).join('');
-}
-
-// Tab anzeigen
-function showTab(tab) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-  const tabBtn = document.querySelector(`.tab[onclick="showTab('${tab}')"]`);
-  if (tabBtn) tabBtn.classList.add('active');
-  const tabContent = document.getElementById(`${tab}-tab`);
-  if (tabContent) tabContent.classList.add('active');
-
-  switch (tab) {
-    case 'lernen':     loadFlashcards();                          break;
-    case 'wissen':     searchLibrary(); loadCaseStudies();        break;
-    case 'praxis':                                                 break;
-    case 'akademisch':                                             break;
-    case 'ki':                                                     break;
-    case 'netzwerk':   loadGroups(); loadMentors(); loadResources(); break;
-  }
-}
-
-// Initialisierung
-window.onload = function() {
+// ── INITIALISIERUNG ─────────────────────────────────────────────────────────
+window.addEventListener('load', () => {
   updateTimerDisplay();
-  // Hash-basierte Tab-Auswahl (von index.html-Links)
-  const hash = window.location.hash.replace('#', '');
-  const validTabs = ['lernen', 'wissen', 'praxis', 'akademisch', 'ki', 'netzwerk'];
-  showTab(validTabs.includes(hash) ? hash : 'lernen');
-};
+  renderChatVerlauf();
+  const hash=window.location.hash.replace('#','');
+  const gueltigeTabs=['bibliothek','datenbanken','fallstudien','tools','ki','netzwerk','ressourcen'];
+  showTab(gueltigeTabs.includes(hash) ? hash : 'bibliothek');
+});
